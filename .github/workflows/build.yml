@@ -1,132 +1,87 @@
-# BOT BUILD WEB2APK - pipeline utama (dipicu oleh bot lewat workflow_dispatch)
-# prepare : ambil source dari draft release (satu-satunya job yang boleh baca release)
-# flutter/native/web : build di job TERPISAH tanpa token tulis (kode user tidak bisa menyentuh repo/release)
-# publish : unggah APK + log ke draft release (job ini tidak menjalankan kode user)
-name: Build
-run-name: build-${{ inputs.job_id }}
-
+name: Build Flutter APK (Fallback Worker)
 on:
   workflow_dispatch:
     inputs:
-      job_id:
-        description: ID job dari bot
+      jobId:
+        description: 'Job ID from Bot'
         required: true
-        type: string
-      release_id:
-        description: ID draft release berisi source
+      userId:
+        description: 'User ID'
         required: true
-        type: string
-      project_type:
-        description: apk (otomatis) | flutter | native | web
+      payload:
+        description: 'Build Payload (JSON)'
         required: true
-        type: choice
-        options: [apk, flutter, native, web]
-      mode:
-        description: release | debug
-        required: true
-        default: release
-        type: choice
-        options: [release, debug]
-
-permissions:
-  contents: read
-
 jobs:
-  prepare:
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write
     steps:
-      - name: "[05] Mengunduh source dari worker"
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RID: ${{ inputs.release_id }}
-        run: |
-          mkdir -p input
-          gh api "repos/$REPO/releases/$RID" --jq '.assets[] | "\(.id)\t\(.name)"' | while IFS=$'\t' read -r id name; do
-            echo "unduh $name"
-            gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "input/$name"
-          done
-          ls -la input
-      - name: "[10] Verifikasi file"
-        run: |
-          if [ -f input/input.zip ]; then python3 -c "import zipfile,sys; z=zipfile.ZipFile('input/input.zip'); bad=z.testzip(); sys.exit('ZIP rusak: '+str(bad) if bad else 0)"; fi
-      - name: Simpan input untuk job build
-        uses: actions/upload-artifact@v7
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
-          name: input
-          path: input/
-          retention-days: 1
-          compression-level: 0
-
-  apk:
-    needs: prepare
-    if: ${{ inputs.project_type == 'apk' }}
-    uses: ./.github/workflows/build-apk.yml
-    with:
-      mode: ${{ inputs.mode }}
-    permissions:
-      contents: read
-
-  flutter:
-    needs: prepare
-    if: ${{ inputs.project_type == 'flutter' }}
-    uses: ./.github/workflows/build-flutter.yml
-    with:
-      mode: ${{ inputs.mode }}
-    permissions:
-      contents: read
-
-  native:
-    needs: prepare
-    if: ${{ inputs.project_type == 'native' }}
-    uses: ./.github/workflows/build-native.yml
-    with:
-      mode: ${{ inputs.mode }}
-    permissions:
-      contents: read
-
-  web:
-    needs: prepare
-    if: ${{ inputs.project_type == 'web' }}
-    uses: ./.github/workflows/build-web.yml
-    with:
-      mode: ${{ inputs.mode }}
-    permissions:
-      contents: read
-
-  publish:
-    needs: [prepare, apk, flutter, native, web]
-    if: ${{ always() && needs.prepare.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write
-    steps:
-      - name: "[90] Mengambil hasil build"
-        uses: actions/download-artifact@v8
-        continue-on-error: true
+          distribution: 'zulu'
+          java-version: '17'
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
         with:
-          name: output
-          path: out
-      - name: "[93] Mengirim hasil ke bot"
+          flutter-version: '3.38.0'
+          channel: 'stable'
+      - name: Prepare Project
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RID: ${{ inputs.release_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          ls -la out || true
-          for f in app.apk build.log context.json result.json; do
-            if [ -f "out/$f" ]; then
-              echo "unggah $f"
-              curl -sS --fail -X POST \
-                -H "Authorization: Bearer $GH_TOKEN" \
-                -H "Content-Type: application/octet-stream" \
-                --data-binary "@out/$f" \
-                "https://uploads.github.com/repos/$REPO/releases/$RID/assets?name=$f" > /dev/null
-            fi
-          done
-      - name: "[95] Selesai"
-        run: echo "pipeline selesai"
+          set -e
+          echo '${{ github.event.inputs.payload }}' > payload.json
+          cat payload.json
+          ASSET_URL=$(jq -r '.zipAssetUrl // .url // empty' payload.json)
+          if [ -z "$ASSET_URL" ]; then
+            echo "::error::Tidak ada zipAssetUrl atau url di payload. Isi payload:"
+            cat payload.json
+            exit 1
+          fi
+          echo "Downloading project source from: $ASSET_URL"
+          rm -rf project project.zip
+          mkdir -p project
+          if [[ "$ASSET_URL" == *"api.github.com"* ]]; then
+            curl -fL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/octet-stream" \
+              -o project.zip \
+              "$ASSET_URL"
+          else
+            curl -fL -o project.zip "$ASSET_URL"
+          fi
+          unzip -q project.zip -d project
+          PUBSPEC=$(find project -maxdepth 5 -type f -name pubspec.yaml | head -n 1)
+          if [ -z "$PUBSPEC" ]; then
+            echo "::error::pubspec.yaml tidak ditemukan di dalam ZIP. Pastikan ini project Flutter yang valid."
+            find project -maxdepth 3
+            exit 1
+          fi
+          PROJECT_ROOT=$(dirname "$PUBSPEC")
+          echo "PROJECT_ROOT=$PROJECT_ROOT" >> "$GITHUB_ENV"
+          echo "Detected Flutter project root: $PROJECT_ROOT"
+      - name: Build APK
+        run: |
+          set -e
+          cd "$PROJECT_ROOT"
+          flutter clean
+          flutter pub get
+          flutter build apk --release
+      - name: Locate APK
+        run: |
+          set -e
+          APK_PATH=$(find "$PROJECT_ROOT" -type f -name "app-release.apk" -path "*/flutter-apk/*" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "::error::app-release.apk tidak ditemukan setelah build."
+            find "$PROJECT_ROOT/build" -maxdepth 5 2>/dev/null || true
+            exit 1
+          fi
+          echo "APK_PATH=$APK_PATH" >> "$GITHUB_ENV"
+          echo "Found APK at: $APK_PATH"
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.jobId }}
+          path: ${{ env.APK_PATH }}
