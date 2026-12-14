@@ -32,7 +32,7 @@ CFG = {
     "target_sdk": 36,
     "min_sdk": 21,
     "jvmargs": "-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8",
-    "max_attempts": 5,
+    "max_attempts": 6,
     "max_extract_bytes": 6 * 1024 ** 3,
     "max_files": 200000,
     "max_patch_bytes": 200 * 1024,
@@ -40,10 +40,12 @@ CFG = {
 }
 # AGP (major.minor) -> Gradle minimum yang diwajibkan
 AGP_GRADLE = {
+    (1, 5): "2.14.1", (2, 0): "2.14.1", (2, 1): "2.14.1", (2, 2): "2.14.1", (2, 3): "3.3",
+    (3, 0): "4.1", (3, 1): "4.4", (3, 2): "4.6", (3, 3): "4.10.1", (3, 4): "5.1.1", (3, 5): "5.4.1", (3, 6): "5.6.4",
     (4, 0): "6.1.1", (4, 1): "6.5", (4, 2): "6.7.1", (7, 0): "7.0.2", (7, 1): "7.2", (7, 2): "7.3.3",
     (7, 3): "7.4", (7, 4): "7.5", (8, 0): "8.0", (8, 1): "8.0", (8, 2): "8.2", (8, 3): "8.4", (8, 4): "8.6",
     (8, 5): "8.7", (8, 6): "8.7", (8, 7): "8.9", (8, 8): "8.10.2", (8, 9): "8.11.1", (8, 10): "8.11.1",
-    (8, 11): "8.13", (8, 12): "8.13", (8, 13): "8.13",
+    (8, 11): "8.13", (8, 12): "8.13", (8, 13): "8.13", (8, 14): "8.14.3", (9, 0): "9.1.0", (9, 1): "9.1.0",
 }
 # library lama bermasalah -> versi aman (diterapkan hanya bila kode versi lebih rendah)
 LIB_MIN = {
@@ -420,7 +422,10 @@ def gradle_for_agp(agp):
     key = (v[0], v[1])
     if key in AGP_GRADLE:
         return AGP_GRADLE[key]
-    return CFG["gradle"] if v >= (8, 0) else "7.6.4"
+    lower = [k for k in AGP_GRADLE if k <= key]
+    if lower:  # versi AGP belum ada di tabel -> pakai entri terdekat di bawahnya (lebih baru dari tabel -> Gradle terbaru)
+        return AGP_GRADLE[max(lower)] if key < max(AGP_GRADLE) else max(CFG["gradle"], AGP_GRADLE[max(lower)], key=ver_tuple)
+    return "4.10.1"
 
 
 def wrapper_version(root):
@@ -453,7 +458,8 @@ def ensure_gradle_common(root, flutter_dir=False):
     """perbaikan aturan lembut yang aman diterapkan sebelum build"""
     gp = os.path.join(root, "gradle.properties")
     want = {"org.gradle.jvmargs": CFG["jvmargs"], "android.useAndroidX": "true", "android.enableJetifier": "true",
-            "org.gradle.daemon": "false", "org.gradle.parallel": "true"}
+            "org.gradle.daemon": "false", "org.gradle.parallel": "true",
+            "org.gradle.caching": "true", "kotlin.incremental": "false"}
     txt = read(gp) if os.path.exists(gp) else ""
     add = []
     for k, v in want.items():
@@ -597,6 +603,7 @@ def key_properties_fallback(root):
 # ───────────────────────── toolchain yang COCOK dengan project ─────────────────────────
 DART_FLUTTER = [((3, 10), "stable"), ((3, 9), "3.35.7"), ((3, 8), "3.32.8"), ((3, 7), "3.29.3"), ((3, 6), "3.27.4"), ((3, 5), "3.24.5"), ((3, 4), "3.22.3"),
                 ((3, 3), "3.19.6"), ((3, 2), "3.16.9"), ((3, 1), "3.13.9"), ((3, 0), "3.10.6")]
+FLUTTER_DART2_OLD = "2.10.5"  # Flutter terakhir yang masih menjalankan kode pre-null-safety
 FLUTTER_DART2 = "3.7.12"  # Flutter terakhir berbasis Dart 2.x (mendukung null-safety sound/unsound)
 
 
@@ -651,7 +658,15 @@ def flutter_for_pubspec(root):
     if not low:
         return "stable"
     dm = (int(low.group(1)), int(low.group(2)))
+    # V10: paket yang menuntut Dart lebih baru dari batas environment (mis. flutter_lints ^5 -> Dart 3.5)
+    for pk, table in (("flutter_lints", {6: (3, 8), 5: (3, 5), 4: (3, 1)}), ("lints", {6: (3, 8), 5: (3, 5), 4: (3, 1)})):
+        pm = re.search(r"^[ \t]+" + pk + r":\s*[\"']?[\^>=\s]*(\d+)", t, re.M)
+        if pm and int(pm.group(1)) in table and dm[0] >= 3:
+            dm = max(dm, table[int(pm.group(1))])
     if dm[0] < 3:
+        # V10: Dart < 2.12 = project lama tanpa null-safety -> Flutter 2.10.x (Dart 2.16) masih mengizinkan unsound null-safety / kode lama
+        if dm < (2, 12):
+            return FLUTTER_DART2_OLD
         return FLUTTER_DART2
     rel = release_for_dart(dm)
     if rel:
@@ -670,6 +685,8 @@ def java_for_project(root):
         return "8"
     if v < (7, 3):
         return "11"
+    if v >= (9, 0):
+        return "21"
     return "17"
 
 
@@ -685,6 +702,15 @@ def use_java(ver):
             set_env("JAVA_HOME", c)
             log("JDK dipakai:", ver, c)
             return c
+    # tidak ada: pakai JDK terdekat yang tersedia (urutan paling kompatibel dengan toolchain lama maupun baru)
+    for alt in {"8": ("11", "17"), "11": ("8", "17"), "17": ("21", "11"), "21": ("17",)}.get(str(ver), ("17", "11")):
+        if alt != ver:
+            for k in ("JAVA_HOME_%s_X64" % alt, "JAVA_HOME_%s_arm64" % alt):
+                jh = os.environ.get(k)
+                if jh and os.path.isdir(jh):
+                    set_env("JAVA_HOME", jh)
+                    log("JDK %s tidak ada, memakai JDK %s: %s" % (ver, alt, jh))
+                    return jh
     log("JDK %s tidak tersedia di runner, memakai bawaan" % ver)
     return None
 
@@ -708,6 +734,29 @@ try { gradle.settingsEvaluated { s -> try { danzzFix(s.pluginManagement.reposito
 allprojects {
     try { danzzFix(project.buildscript.repositories) } catch (Throwable ignored) { }
     try { danzzFix(project.repositories) } catch (Throwable ignored) { }
+    // V12: modul library/app lama tanpa namespace (AGP 8+) -> ambil dari package di manifest
+    try {
+        project.afterEvaluate { p ->
+            try {
+                def ext = p.extensions.findByName('android')
+                if (ext != null && ext.hasProperty('namespace')) {
+                    def cur = ext.namespace
+                    if (cur == null || cur.toString().isEmpty()) {
+                        def mf = new File(p.projectDir, 'src/main/AndroidManifest.xml')
+                        if (mf.exists()) {
+                            def mm = (mf.text =~ /package\\s*=\\s*"([\\w.]+)"/)
+                            if (mm.find()) { ext.namespace = mm.group(1) }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) { }
+            // V12: repositori cadangan agar library yang hanya ada di jitpack / plugin portal tetap ketemu
+            try {
+                def has = { n -> p.repositories.any { it instanceof MavenArtifactRepository && it.url.toString().contains(n) } }
+                if (p.repositories.size() > 0 && !has('jitpack.io')) { p.repositories.maven { url 'https://jitpack.io'; content { includeGroupByRegex 'com[.]github[.].*' } } }
+            } catch (Throwable ignored) { }
+        }
+    } catch (Throwable ignored) { }
 }
 """
 
@@ -719,7 +768,8 @@ def user_gradle_setup():
     gp = os.path.join(gh, "gradle.properties")
     old = read(gp) if os.path.exists(gp) else ""
     add = []
-    for k, v in (("org.gradle.jvmargs", CFG["jvmargs"]), ("org.gradle.daemon", "false")):
+    for k, v in (("org.gradle.jvmargs", CFG["jvmargs"]), ("org.gradle.daemon", "false"), ("kotlin.jvm.target.validation.mode", "warning"),
+                 ("org.gradle.internal.http.connectionTimeout", "180000"), ("org.gradle.internal.http.socketTimeout", "180000")):
         if not re.search(r"^\s*" + re.escape(k) + r"\s*=", old, re.M):
             add.append("%s=%s" % (k, v))
     if add:
@@ -901,6 +951,58 @@ def parse_errors(text, root):
     return errs[:40]
 
 
+def static_repair(root, typ):
+    """V12: perbaikan statis penyebab build gagal paling umum (dijalankan mulai percobaan ke-2)"""
+    for p in gradle_files(root):
+        d = os.path.dirname(p)
+        t = read(p)
+        # file proguard yang dirujuk tetapi tidak ada -> buat kosong
+        for m in re.finditer(r"proguardFiles?\s*\(?[^\n]*", t):
+            for f in re.findall(r"['\"]([\w./-]+\.(?:pro|txt|cfg))['\"]", m.group(0)):
+                if f.startswith("proguard-android") or ".." in f or f.startswith("/"):
+                    continue
+                fp = os.path.join(d, f)
+                if not os.path.exists(fp):
+                    try:
+                        write(fp, "# dibuat otomatis oleh worker\n")
+                        fixed("file proguard hilang dibuat: %s" % os.path.relpath(fp))
+                    except Exception:
+                        pass
+        # plugin google-services tanpa google-services.json -> komentari
+        if re.search(r"com\.google\.gms\.google-services", t) and not os.path.exists(os.path.join(d, "google-services.json")):
+            edit_file(p, lambda x: re.sub(r"^(\s*)(apply\s+plugin\s*:\s*['\"]com\.google\.gms\.google-services['\"]|id\s*\(?\s*['\"]com\.google\.gms\.google-services['\"].*)$", r"\1// [danzz-orig] \2", x, flags=re.M),
+                      "plugin google-services dikomentari (google-services.json tidak ada)")
+        # apply from file yang tidak ada
+        def _af(x, d=d):
+            def r(m):
+                f = m.group(3)
+                if re.match(r"^(https?:|\$)", f):
+                    return m.group(0)
+                return m.group(0) if os.path.exists(os.path.normpath(os.path.join(d, f))) else m.group(1) + "// [danzz-orig] " + m.group(2)
+            return re.sub(r"^(\s*)(apply\s+from\s*:\s*['\"]([^'\"$]+\.gradle)['\"][^\n]*)$", r, x, flags=re.M)
+        edit_file(p, _af, "apply from ke file yang tidak ada dikomentari")
+    gp = os.path.join(root, "gradle.properties")
+    t = read(gp) if os.path.exists(gp) else ""
+    add = []
+    for k, v in (("android.useAndroidX", "true"), ("android.enableJetifier", "true"), ("kotlin.jvm.target.validation.mode", "warning"),
+                 ("android.suppressUnsupportedCompileSdk", "36")):
+        if not re.search(r"^\s*" + re.escape(k) + r"\s*=", t, re.M):
+            add.append("%s=%s" % (k, v))
+    t = re.sub(r"^\s*android\.enable(R8|D8|Aapt2|BuildCache|IncrementalDesugaring)[^\n]*\n", "", t, flags=re.M | re.I)
+    t = re.sub(r"\s*-XX:(MaxPermSize|PermSize)=\S+", "", t)
+    if add or t != (read(gp) if os.path.exists(gp) else ""):
+        write(gp, t.rstrip("\n") + ("\n" if t else "") + "\n".join(add) + "\n")
+        fixed("gradle.properties dilengkapi (AndroidX/Jetifier/JVM target) & flag usang dibuang")
+
+
+def gradle_mirror(root):
+    """V12: distribusi Gradle gagal diunduh -> pakai mirror Tencent"""
+    wp = os.path.join(root, "gradle", "wrapper", "gradle-wrapper.properties")
+    if os.path.exists(wp):
+        edit_file(wp, lambda t: re.sub(r"https\\?://services\.gradle\.org/distributions/", "https://mirrors.cloud.tencent.com/gradle/", t),
+                  "distribusi Gradle memakai mirror")
+
+
 def apply_fixes_from_log(text, root, typ, attempt):
     """kembalikan list perbaikan yang diterapkan (kosong = tidak ada yang bisa dilakukan aturan)"""
     before = len(STATE["fixes"])
@@ -962,6 +1064,61 @@ def apply_fixes_from_log(text, root, typ, attempt):
         fix_local_properties(root, typ == "flutter")
     if re.search(r"lint|LintVital", low, re.I) and attempt >= 2:
         set_env("DANZZ_SKIP_LINT", "1")
+    # ── V12: aturan log tambahan ──
+    if re.search(r"Cannot fit requested classes in a single dex file|Too many field references|method ID is not in range|DexArchiveMergerException", low):
+        for p in gradle_files(root):
+            if p.endswith(("app/build.gradle", "app/build.gradle.kts")):
+                kts = p.endswith(".kts")
+                edit_file(p, lambda t: t if "multiDexEnabled" in t else re.sub(r"(defaultConfig\s*\{)", r"\1\n        multiDexEnabled " + ("= true" if kts else "true"), t, 1), "multiDex diaktifkan")
+                edit_file(p, lambda t: t if re.search(r"androidx\.multidex|support:multidex", t) else re.sub(r"(dependencies\s*\{)", r"\1\n    implementation " + ('("androidx.multidex:multidex:2.0.1")' if kts else "'androidx.multidex:multidex:2.0.1'"), t, 1), "library multidex ditambah")
+    if re.search(r"Inconsistent JVM-target compatibility|jvmTarget|jvm target compatibility", low):
+        gp = os.path.join(root, "gradle.properties")
+        t = read(gp) if os.path.exists(gp) else ""
+        if "kotlin.jvm.target.validation.mode" not in t:
+            write(gp, t.rstrip("\n") + "\nkotlin.jvm.target.validation.mode=warning\n")
+            fixed("validasi JVM target Kotlin -> warning")
+    if re.search(r"Duplicate class android\.support|Duplicate class androidx\.|AndroidX|enableJetifier|android\.support\.", low):
+        gp = os.path.join(root, "gradle.properties")
+        t = read(gp) if os.path.exists(gp) else ""
+        add = [x for x in ("android.useAndroidX=true", "android.enableJetifier=true") if x.split("=")[0] not in t]
+        if add:
+            write(gp, t.rstrip("\n") + "\n" + "\n".join(add) + "\n")
+            fixed("AndroidX + Jetifier diaktifkan")
+    if re.search(r"Could not (?:install|download) Gradle distribution|Gradle distribution .* (?:timed out|failed)|services\.gradle\.org.*(?:timed out|Connection)", low):
+        gradle_mirror(root)
+    if re.search(r"NDK .* did not have a source\.properties|No version of NDK matched|ndk.*not installed|CMake .* not found|Failed to install the following Android SDK packages", low, re.I):
+        try:
+            sdk_install(["ndk;27.0.12077973", "cmake;3.22.1"])
+            fixed("NDK/CMake dipasang ulang")
+        except Exception:
+            pass
+    if re.search(r"No space left on device", low):
+        sh("rm -rf ~/.gradle/caches/transforms-* ~/.gradle/caches/build-cache-* /usr/share/dotnet /opt/ghc 2>/dev/null || true", check=False)
+        fixed("ruang disk dibersihkan")
+    if re.search(r"Execution failed for task ':.*:(?:lintVital|lintAnalyze|lintVitalRelease)|Lint found fatal errors|lint.*abortOnError", low, re.I):
+        set_env("DANZZ_SKIP_LINT", "1")
+    if re.search(r"Manifest merger failed", low) and attempt >= 2:
+        for p in glob.glob(os.path.join(root, "**", "AndroidManifest.xml"), recursive=True):
+            if "/build/" in p.replace("\\", "/"):
+                continue
+            m = re.findall(r"tools:replace=\"([^\"]+)\"", low)
+            sug = re.search(r"Suggestion: add 'tools:replace=\"([^\"]+)\"'", low)
+            if sug and "<application" in read(p):
+                def _tr(t, sug=sug):
+                    if "xmlns:tools" not in t:
+                        t = re.sub(r"<manifest\b", '<manifest xmlns:tools="http://schemas.android.com/tools"', t, 1)
+                    if "tools:replace" in t:
+                        return t
+                    return re.sub(r"<application\b", '<application tools:replace="%s"' % sug.group(1), t, 1)
+                edit_file(p, _tr, "tools:replace ditambah (manifest merger)")
+                break
+    if re.search(r"Daemon .* disappeared|Gradle build daemon .* (?:disappeared|crashed)|was killed|Out of memory: Kill", low, re.I):
+        set_env("GRADLE_OPTS", "-Xmx3g")
+        fixed("Gradle daemon dimatikan sistem -> memori diturunkan 3g")
+    if attempt >= 2:
+        static_repair(root, typ)
+    if attempt >= 5:
+        gradle_mirror(root)
     if attempt >= 4:
         modernize(root)
     return STATE["fixes"][before:]
@@ -1138,7 +1295,15 @@ def flutter_pub(root, upgrade=False):
     cap = []
     if upgrade:
         sh(["flutter", "pub", "upgrade", "--major-versions"], cwd=root, check=False, capture=cap)
-    rc = sh(["flutter", "pub", "get"], cwd=root, check=False, capture=cap)
+    rc = 1
+    for k in range(3):  # pub.dev kadang timeout -> ulang sampai 3x
+        part = []
+        rc = sh(["flutter", "pub", "get"], cwd=root, check=False, capture=part)
+        cap.extend(part)
+        if rc == 0 or not re.search(r"timed out|Connection (?:reset|closed|refused)|Could not resolve host|SocketException|HandshakeException|503|502", "".join(part), re.I):
+            break
+        log("pub get gagal karena jaringan, ulang (%d/3)" % (k + 1))
+        time.sleep(6 * (k + 1))
     return rc, "".join(cap)
 
 
@@ -1177,11 +1342,15 @@ def cmd_flutter(a):
     for attempt in range(1, CFG["max_attempts"] + 1):
         STATE["attempts"] = attempt
         log("ATTEMPT %d/%d  [%s]" % (attempt, CFG["max_attempts"], {1: "apa adanya", 2: "perbaikan dari log", 3: "perbaikan + resolusi ulang dependensi",
-                                                                    4: "modernisasi", 5: "pilihan terakhir"}.get(attempt, "")))
+                                                                    4: "modernisasi + tanpa tree-shake", 5: "mode aman (satu ABI)", 6: "pilihan terakhir"}.get(attempt, "")))
         cap = []
         args = ["flutter", "build", "apk", mode]
         if env_extra().get("DANZZ_SKIP_LINT"):
             args.append("--android-skip-build-dependency-validation")
+        if attempt >= 3:
+            args.append("--no-tree-shake-icons")
+        if attempt >= 5:
+            args += ["--target-platform", "android-arm64", "--no-pub"] if os.path.isdir(os.path.join(root, ".dart_tool")) else ["--target-platform", "android-arm64"]
         rc = sh(args, cwd=root, check=False, capture=cap)
         last = "".join(cap)
         apk = collect_apk(os.path.join(root, "build", "app", "outputs")) or apk_failed_but_exists(root, last)
@@ -1189,6 +1358,12 @@ def cmd_flutter(a):
             return finish(apk)
         if attempt == CFG["max_attempts"]:
             break
+        if re.search(r"Unable to find (?:bundled )?Java|JAVA_HOME|flutter doctor|Could not determine java version", last, re.I):
+            use_java(java_for_project(android if os.path.isdir(android) else root))
+        if re.search(r"Gradle task assembleRelease failed|Gradle build failed to produce an .apk", last) and attempt == 3:
+            sh(["flutter", "clean"], cwd=root, check=False)
+            flutter_pub(root)
+            fixed("flutter clean + pub get ulang")
         if re.search(r"unsupported Gradle project|deprecated imperative apply|Flutter Gradle plugin|v1 embedding|Build failed due to use of deleted Android v1|flutter_embedding|FlutterApplication", last, re.I):
             flutter_migrate_android(root)
         if re.search(r"version solving failed|Because .* depends on|pub get failed|requires SDK version", last, re.I):
@@ -1213,7 +1388,8 @@ def cmd_flutter(a):
 
 # ───────────────────────── native ─────────────────────────
 def gradle_args(attempt):
-    a = ["--no-daemon", "--stacktrace", "--warning-mode=none", "-Dorg.gradle.jvmargs=" + CFG["jvmargs"]]
+    a = ["--no-daemon", "--stacktrace", "--warning-mode=none", "--build-cache", "--parallel", "-Dorg.gradle.jvmargs=" + CFG["jvmargs"],
+         "-Dorg.gradle.internal.http.connectionTimeout=180000", "-Dorg.gradle.internal.http.socketTimeout=180000"]
     if attempt > 1 or env_extra().get("DANZZ_REFRESH"):
         a.append("--refresh-dependencies")
     if env_extra().get("DANZZ_SKIP_LINT"):
